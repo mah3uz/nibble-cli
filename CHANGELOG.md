@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **0.3.5 is published here:** its Apple Silicon build failed on GitHub, so it never came out. This release has its new
+  sign-in page.
+
 ## 0.3.5 - 2027-01-01
 
 - **The page you land on after signing in looks like Nibble and says how it went:** it names the site you connected, or
