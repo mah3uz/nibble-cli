@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.3.6 - 2027-01-01
+
 - **0.3.5 is published here:** its Apple Silicon build failed on GitHub, so it never came out. This release has its new
   sign-in page.
 
