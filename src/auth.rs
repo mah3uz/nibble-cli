@@ -6,8 +6,9 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 use std::sync::mpsc;
 use std::time::Duration;
 use url::Url;
@@ -102,8 +103,14 @@ pub fn browser_login(server: &Server, open_browser: bool) -> Result<Tokens> {
         anstream::eprintln!("{}", paint(DIM, "Couldn't open a browser; open the address above yourself."));
     }
 
-    let params = wait_for_callback(listener)?;
-    if params.get("state") != Some(&state) {
+    let (params, stream) = wait_for_callback(listener)?;
+    let result = exchange(server, &params, &state, &verifier, &redirect_uri);
+    show_result(stream, &sign_in_page(&server.issuer, result.is_ok()));
+    result
+}
+
+fn exchange(server: &Server, params: &HashMap<String, String>, state: &str, verifier: &str, redirect_uri: &str) -> Result<Tokens> {
+    if params.get("state").map(String::as_str) != Some(state) {
         bail!("the sign-in came back with the wrong state; nothing was saved");
     }
     if let Some(iss) = params.get("iss")
@@ -121,15 +128,37 @@ pub fn browser_login(server: &Server, open_browser: bool) -> Result<Tokens> {
         &[
             ("grant_type", "authorization_code"),
             ("code", code),
-            ("redirect_uri", &redirect_uri),
+            ("redirect_uri", redirect_uri),
             ("client_id", CLIENT_ID),
-            ("code_verifier", &verifier),
+            ("code_verifier", verifier),
             ("resource", &server.api),
         ],
     )
 }
 
-fn wait_for_callback(listener: TcpListener) -> Result<std::collections::HashMap<String, String>> {
+fn sign_in_page(issuer: &str, connected: bool) -> String {
+    let (state, heading, next) = if connected {
+        ("connected", "You’re connected", "You can close this tab and go back to your terminal.")
+    } else {
+        ("failed", "Not connected", "Nothing was saved. Your terminal says what happened.")
+    };
+    let site = issuer.split_once("://").map_or(issuer, |(_, host)| host);
+    include_str!("signed-in.html")
+        .replace("{{state}}", state)
+        .replace("{{heading}}", heading)
+        .replace("{{next}}", next)
+        .replace("{{site}}", &site.replace('&', "&amp;").replace('<', "&lt;"))
+}
+
+fn show_result(mut stream: TcpStream, body: &str) {
+    let _ = write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+}
+
+fn wait_for_callback(listener: TcpListener) -> Result<(HashMap<String, String>, TcpStream)> {
     let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
@@ -145,13 +174,7 @@ fn wait_for_callback(listener: TcpListener) -> Result<std::collections::HashMap<
                 let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                 continue;
             }
-            let body = "<!doctype html><meta charset=utf-8><title>Nibble</title><p style=\"font:16px system-ui;margin:4rem auto;max-width:28rem\">You can close this tab and go back to your terminal.";
-            let _ = write!(
-                stream,
-                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            let _ = sender.send(url.query_pairs().into_owned().collect());
+            let _ = sender.send((url.query_pairs().into_owned().collect(), stream));
             break;
         }
     });
@@ -231,5 +254,61 @@ fn token_request(server: &Server, form: &[(&str, &str)]) -> Result<Tokens> {
 pub fn revoke(site: &crate::config::Site, token: &str) {
     if let Some(endpoint) = &site.revocation_endpoint {
         let _ = http::client().post(endpoint).form(&[("token", token), ("client_id", CLIENT_ID)]).send();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+
+    fn answer(callback: &str) -> (String, String) {
+        let site = TcpListener::bind("127.0.0.1:0").unwrap();
+        let issuer = format!("http://{}", site.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut stream, _) = site.accept().unwrap();
+            let _ = stream.read(&mut [0; 4096]);
+            let body = r#"{"access_token":"a"}"#;
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        });
+        let server = Server {
+            token_endpoint: format!("{issuer}/token"),
+            api: issuer.clone(),
+            authorization_endpoint: String::new(),
+            revocation_endpoint: None,
+            device_endpoint: None,
+            issuer,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut browser = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        write!(browser, "GET {callback} HTTP/1.1\r\n\r\n").unwrap();
+        let (params, stream) = wait_for_callback(listener).unwrap();
+        let result = exchange(&server, &params, "s", "v", "r");
+        show_result(stream, &sign_in_page(&server.issuer, result.is_ok()));
+        let mut page = String::new();
+        let _ = browser.read_to_string(&mut page);
+        (page, server.issuer.replace("http://", ""))
+    }
+
+    #[test]
+    fn the_browser_is_told_what_became_of_the_sign_in() {
+        let (page, site) = answer("/callback?code=c&state=s");
+        assert!(page.contains("You’re connected") && page.contains(&site));
+
+        for refused in ["/callback?error=access_denied&state=s", "/callback?code=c&state=forged"] {
+            let (page, _) = answer(refused);
+            assert!(page.contains("Not connected") && !page.contains("You’re connected"), "{refused}");
+        }
+    }
+
+    #[test]
+    fn the_page_asks_nothing_of_the_network_since_its_address_holds_the_sign_in_code() {
+        let page = sign_in_page("https://example.com", true);
+        assert!(!page.contains("{{"));
+        assert!(!page.replace("http://www.w3.org/2000/svg", "").contains("http"));
     }
 }

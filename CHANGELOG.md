@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **The page you land on after signing in looks like Nibble and says how it went:** it names the site you connected, or
+  says you aren't connected when you declined or the sign-in failed. It used to say the same either way.
+
 ## 0.3.4 - 2026-10-30
 
 - **`nibble connect` never overwrites a skill or server it didn't write:** when the skill's folder is a link, or holds
