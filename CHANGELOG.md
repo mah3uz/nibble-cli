@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.3.5 - 2027-01-01
+
 - **The page you land on after signing in looks like Nibble and says how it went:** it names the site you connected, or
   says you aren't connected when you declined or the sign-in failed. It used to say the same either way.
 
